@@ -2,8 +2,7 @@ import { useMemo, useCallback } from 'react'
 import { formatBytes } from '../lib/drives.js'
 import { CLEANUP_CATEGORIES } from '../lib/cleanup.js'
 
-export default function Cleanup({ enabledIds, setEnabledIds, deletionMode, setDeletionMode, onPreview, preview, previewing, previewError, log }){
-export default function Cleanup({ enabledIds, setEnabledIds, onPreview, onStopPreview, preview, previewing, previewError, log }){
+export default function Cleanup({ enabledIds, setEnabledIds, deletionMode, setDeletionMode, onPreview, onStopPreview, preview, previewing, previewError, log }){
   const toggle = useCallback((id)=>{
     setEnabledIds(ids=> ids.includes(id)? ids.filter(x=>x!==id) : [...ids, id])
   }, [setEnabledIds])
