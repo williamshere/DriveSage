@@ -29,6 +29,10 @@
    return null
  }
 
+ export function isDesktopApp(){
+   return Boolean(typeof window !== 'undefined' && window.__TAURI__?.core?.invoke)
+ }
+
  export async function scanStorage(maxDepth, fileCap, excludedPaths=[]){
    return invokeTauri('scanner', {maxDepth, fileCap, excludedPaths})
  }
@@ -45,6 +49,10 @@
    if(d) return d
    try { const r=await fetch('/api/cleanup',{method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({categories})}); if(r.ok) return await r.json()} catch {}
    return null
+ }
+
+ export async function executeCleanup(files, mode='recycle'){
+   return invokeTauri('execute_cleanup_command', {files, mode, confirmed:true})
  }
 
  export async function getForecast(driveId, history){
