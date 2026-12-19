@@ -18,12 +18,12 @@ const HealthRing = memo(function HealthRing({ score, band }) {
   )
 })
 
-const DriveCard = memo(function DriveCard({ drive, history, onSelect }) {
+const DriveCard = memo(function DriveCard({ drive, history, onSelect, warningTemp }) {
   const health = computeHealth({
     wearPercent: drive.wearPercent ?? 0,
     tempHistory: history?.temps || [],
     maxTemp: drive.temperature ?? 0,
-    warningTemp: 50,
+    warningTemp,
     reallocated: drive.reallocated ?? 0,
     pending: drive.pending ?? 0,
     crcErrors: drive.crcErrors ?? 0,
@@ -42,13 +42,10 @@ const DriveCard = memo(function DriveCard({ drive, history, onSelect }) {
 
   const handleOpen = (event) => {
     event.stopPropagation()
-    if (window.__TAURI__ && window.__TAURI__.shell) {
-      window.__TAURI__.shell.open(`${drive.letter}\\`)
-    } else if (window.__TAURI__ && window.__TAURI__.core) {
-      window.__TAURI__.core.invoke('scanner', { path: `${drive.letter}\\` }).catch(() => {})
-      try { window.__TAURI__.core.invoke('open_path', { path: `${drive.letter}\\` }) } catch {}
+    if (window.__TAURI__?.shell?.open) {
+      window.__TAURI__.shell.open(`${drive.letter}\\`).catch(() => {})
     } else {
-      alert(`Drive path: ${drive.letter}\\ \nModel: ${drive.model}\nSerial: ${drive.serial}\nCapacity: ${formatBytes(capacityBytes)}\nFree: ${formatBytes(freeBytes)}\n\nTip: in Tauri desktop app this opens File Explorer (read-only).`)
+      alert('File Explorer integration is unavailable in this build.')
     }
   }
 
@@ -125,6 +122,7 @@ export default function Dashboard({ drives, histories, settings, onSelectDrive, 
       wearPercent: drive.wearPercent ?? 0,
       maxTemp: drive.temperature ?? 0,
       tempHistory: historyMap.get(drive.id)?.temps || [],
+      warningTemp: settings.tempWarning,
       reallocated: drive.reallocated ?? 0,
       pending: drive.pending ?? 0,
       crcErrors: drive.crcErrors ?? 0,
@@ -152,8 +150,8 @@ export default function Dashboard({ drives, histories, settings, onSelectDrive, 
   }), [sortedDrives])
 
   const driveCards = useMemo(() => drives.map((drive) => (
-    <DriveCard key={drive.id} drive={drive} history={historyMap.get(drive.id)} onSelect={onSelectDrive} />
-  )), [drives, historyMap, onSelectDrive])
+    <DriveCard key={drive.id} drive={drive} history={historyMap.get(drive.id)} onSelect={onSelectDrive} warningTemp={settings.tempWarning} />
+  )), [drives, historyMap, onSelectDrive, settings.tempWarning])
 
   const realDrivesSafetyList = useMemo(() => drives.map((drive) => (
     <div key={drive.id} className="mono" style={{ fontSize: 11, marginTop: 4 }}>
@@ -199,7 +197,9 @@ export default function Dashboard({ drives, histories, settings, onSelectDrive, 
         </div>
       )}
 
-      <div className="grid grid-3">{driveCards}</div>
+      {drives.length === 0 ? (
+        <div className="card" style={{padding:24, color:'var(--muted)'}}>No physical drives were detected. Refresh the desktop app or check that Windows Storage services are available.</div>
+      ) : <div className="grid grid-3">{driveCards}</div>}
 
       <div className="grid grid-4" style={{ marginTop: 14 }}>
         <div className="card"><div className="card-head"><div className="card-title">Health overview</div></div>

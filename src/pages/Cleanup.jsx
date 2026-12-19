@@ -2,7 +2,7 @@ import { useMemo, useCallback } from 'react'
 import { formatBytes } from '../lib/drives.js'
 import { CLEANUP_CATEGORIES } from '../lib/cleanup.js'
 
-export default function Cleanup({ enabledIds, setEnabledIds, deletionMode, setDeletionMode, onPreview, onStopPreview, preview, previewing, previewError, log }){
+export default function Cleanup({ enabledIds, setEnabledIds, onPreview, onStopPreview, preview, previewing, previewError, log }){
   const toggle = useCallback((id)=>{
     setEnabledIds(ids=> ids.includes(id)? ids.filter(x=>x!==id) : [...ids, id])
   }, [setEnabledIds])
@@ -27,15 +27,7 @@ export default function Cleanup({ enabledIds, setEnabledIds, deletionMode, setDe
   return (
     <div>
       <div className="topbar">
-        <h1 className="h1">Cleanup <small style={{color:'var(--amber)',fontWeight:700}}>Preview only — this build never deletes files</small></h1>
-        <div className="top-actions">
-          <label style={{display:'flex',alignItems:'center',gap:8,fontSize:13,color:'var(--muted)'}}>
-            <select className="select" value={deletionMode} onChange={e=>setDeletionMode(e.target.value)} style={{width:160}}>
-              <option value="recycle">Recycle Bin (default)</option>
-              <option value="permanent">Permanent delete</option>
-            </select>
-          </label>
-        </div>
+        <h1 className="h1">Cleanup <small style={{color:'var(--amber)',fontWeight:700}}>Read-only preview</small></h1>
       </div>
 
       <div className="alert-banner">
@@ -51,7 +43,6 @@ export default function Cleanup({ enabledIds, setEnabledIds, deletionMode, setDe
           <div className="card-body" style={{display:'flex',flexDirection:'column',gap:10}}>
             {categoriesList}
             <button className="btn btn-primary" onClick={onPreview} disabled={previewing || enabledIds.length===0}>{previewing ? 'Measuring…' : 'Build preview'}</button>
-            {deletionMode==='permanent' && <div style={{fontSize:11,color:'var(--red)',fontWeight:700}}>Permanent delete will bypass Recycle Bin for this run.</div>}
             {previewing && <button className="btn" onClick={onStopPreview}>Stop</button>}
           </div>
         </div>
@@ -69,7 +60,7 @@ export default function Cleanup({ enabledIds, setEnabledIds, deletionMode, setDe
                     ))}
                   </tbody>
                 </table>
-                <div style={{padding:14,fontSize:12,color:'var(--muted)'}}>Deleting files from this screen is not available yet, so nothing was removed. Use Windows Disk Cleanup or Storage Sense to reclaim this space.</div>
+                <div style={{padding:14,fontSize:12,color:'var(--muted)'}}>This build provides a read-only preview. No destructive action is exposed until the native cleanup execution command is available; this prevents deleting files without a confirmed, auditable backend operation.</div>
               </>
             )}
           </div>
