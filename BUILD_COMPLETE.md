@@ -48,8 +48,9 @@ cargo tauri build # → single .exe in src-tauri/target/release/bundle
 ```
 npm test — 19/19 pass (6 suites)
   health (5), forecast (3), duplicates (2), cleanup (4), alerts (3), recommendations (2)
-npm run build — Vite production build succeeded after installing dependencies
-cargo test --manifest-path src-tauri\Cargo.toml — 5 tests passed (3 scanner, 2 drive parsing)
+npm run build — Vite production build succeeded (846 modules; fixed duplicated Cleanup export in Cleanup.jsx/App.jsx)
+cargo test --manifest-path src-tauri\Cargo.toml — 6 passed (3 scanner, 2 drive parsing, 1 BOM/empty-object)
+cargo tauri build — drivesage.exe + MSI (4.76 MiB) + NSIS setup (3.32 MiB); app launches with window "DriveSage - Storage Health & Cleanup Studio"
 SMART fields show “unavailable” when a drive does not expose them to Windows (read-only, never writes)
 ```
 

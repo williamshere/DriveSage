@@ -8,7 +8,7 @@ import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianG
 // 💡 What: Used memo() on DriveDetail component.
 // 🎯 Why: Prevents heavy Recharts sub-components from re-rendering every 260ms during a background scan.
 // 📊 Impact: Substantially reduces CPU usage when staying on Drive Detail page while a scan runs.
-export default memo(function DriveDetail({ drive, history, drives, selectedId, onSelect }){
+export default memo(function DriveDetail({ drive, history, drives, selectedId, onSelect, settings }){
   // ⚡ Bolt: Drive detail memoization
   // 💡 What: Used useMemo on drive health and forecast statistics before the early return.
   // 🎯 Why: Recharts elements inside this block are sensitive to rapid parent updates. Calculating stats safely prevents useless computations.
@@ -16,8 +16,8 @@ export default memo(function DriveDetail({ drive, history, drives, selectedId, o
 
   const hs = useMemo(() => {
     if(!drive) return null
-    return computeHealth({ wearPercent: drive.wearPercent??0, maxTemp: drive.temperature??0, tempHistory: history?.temps||[], reallocated: drive.reallocated??0, pending: drive.pending??0, crcErrors: drive.crcErrors??0 })
-  }, [drive, history])
+    return computeHealth({ wearPercent: drive.wearPercent??0, maxTemp: drive.temperature??0, warningTemp: settings?.tempWarning ?? 50, tempHistory: history?.temps||[], reallocated: drive.reallocated??0, pending: drive.pending??0, crcErrors: drive.crcErrors??0 })
+  }, [drive, history, settings?.tempWarning])
 
   const forecast = useMemo(() => estimateDaysUntilFull(history?.frees || []), [history])
   const tempData = useMemo(() => (history?.temps||[]).map((t,i)=>({ day:`D${i+1}`, temp:t })), [history])
@@ -102,7 +102,7 @@ export default memo(function DriveDetail({ drive, history, drives, selectedId, o
             </table>
           </div>
         </div>
-        <div className="card"><div className="card-head"><div className="card-title">Temperature history</div><span className="card-sub mono">14 days • warning 50°C / critical 60°C</span></div>
+        <div className="card"><div className="card-head"><div className="card-title">Temperature history</div><span className="card-sub mono">history • warning {settings?.tempWarning ?? 50}°C / critical {settings?.tempCritical ?? 60}°C</span></div>
           <div className="card-body" style={{height:240}}>
             {tempData.length? (
               <ResponsiveContainer width="100%" height="100%">
