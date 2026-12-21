@@ -1,7 +1,8 @@
 ﻿# DriveSage — Build Complete (Updated)
 
 ## What was built
-Premium local-first Windows desktop app (Vite + React 18, Recharts) + Tauri v2 Rust backend (read-only). All 5 milestones complete plus Tauri wiring for real drive data.
+Premium local-first Windows desktop app (Vite + React 18, Recharts) + Tauri v2 Rust backend (drive/SMART/scanner reads are read-only; the
+cleanup backend can delete allow-listed files — see README "Cleanup deletion"). All 5 milestones complete plus Tauri wiring for real drive data.
 
 ### Tauri v2 Backend (NEW — per prompt)
 - `src-tauri/tauri.conf.json` — productName DriveSage, identifier com.drivesage.app, devUrl http://localhost:1420, frontendDist ../dist, bundle icon
@@ -11,7 +12,7 @@ Premium local-first Windows desktop app (Vite + React 18, Recharts) + Tauri v2 R
   2. `smart` — Get-StorageReliabilityCounter + MSStorageDriver_FailurePredictStatus (degrades to “unavailable” when non-admin/unsupported)
   3. `scanner` — parallel read-only scan of local fixed/removable drives; honors depth, file-count cap, and exclusions; skips system/hidden and protected user folders; returns a real folder map, largest files, and SHA-256-confirmed duplicate groups
   4. `scanner_progress` / `stop_scanner` — scan progress polling and cooperative cancellation
-  5. `cleanup` — allow-list preview only, real file counts/bytes (Win Temp, User Temp, Recycle Bin on all fixed drives, thumb cache, DeliveryOpt); deletion is not implemented
+  5. `cleanup` — allow-list preview, real file counts/bytes (Win Temp, User Temp, Recycle Bin on all fixed drives, thumb cache, DeliveryOpt); plus `execute_cleanup_command`, a registered backend deletion command (allow-listed categories only, `confirmed: true` required, `recycle` mode sends files to the Recycle Bin and is the default, `permanent` mode deletes irreversibly via `Remove-Item -Force`). The Cleanup UI does not call it — the screen is preview-only — but deletion is implemented in the backend; see README "Cleanup deletion"
   6. `forecast` — linear days-until-full, 7-day gate → “insufficient history”
   7. `alerts` — temp/wear/freeSpace thresholds, 24h debounce
   8. `db` — rusqlite tables drives/smart_snapshots/scans/cleanup_actions/settings/alert_log
@@ -30,11 +31,11 @@ Premium local-first Windows desktop app (Vite + React 18, Recharts) + Tauri v2 R
 - **Diagnostics banner** — capacity totals, WMI availability note, SMART unavailable explanation, read-only + no telemetry pills
 
 ### Screens (7)
-Dashboard (real drive cards + health ring + free bar + “unavailable” temps), Drive detail (SMART table + charts), Storage map, Duplicates & large files, Cleanup (preview required, Recycle Bin default), History, Settings — all persisted to drivesage:db:v1.
+Dashboard (real drive cards + health ring + free bar + “unavailable” temps), Drive detail (SMART table + charts), Storage map, Duplicates & large files, Cleanup (read-only preview in the UI; backend deletion command exists but is not wired to any screen — Recycle Bin is its default mode), History, Settings — all persisted to drivesage:db:v1.
 
 ### How to run
 ```powershell
-cd C:\Users\willi\Documents\Projects\DriveSage
+cd "<project-folder>"
 npm install
 npm run dev     # browser preview; filesystem scanning requires the Tauri desktop app
 npm run preview # serves dist on same port
