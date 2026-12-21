@@ -997,6 +997,17 @@ fn scheduler(action: Option<String>) -> Result<serde_json::Value, String> {
 mod drive_tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn powershell_emits_utf8_json_on_windows() {
+        let output =
+            run_powershell(r#"@{text='é中'} | ConvertTo-Json -Compress -ErrorAction Stop"#)
+                .expect("PowerShell query should succeed");
+        let json: serde_json::Value =
+            serde_json::from_str(output.trim()).expect("PowerShell output should be UTF-8 JSON");
+        assert_eq!(json["text"], "é中");
+    }
+
     #[test]
     fn maps_each_volume_to_its_own_disk_without_guessing() {
         let json = r#"[
