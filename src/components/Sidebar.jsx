@@ -34,7 +34,7 @@ export default memo(function Sidebar({ page, setPage, theme, setTheme, settings,
       <div className="sidebar-foot">
         <div className="foot-label">System</div>
         <div className="foot-row"><span>Theme</span>
-          <div className={`toggle ${theme==='light'?'on':''}`} onClick={()=>setTheme(theme==='dark'?'light':'dark')}><i/></div>
+          <button type="button" aria-label="Toggle theme" className={`toggle ${theme==='light'?'on':''}`} onClick={()=>setTheme(theme==='dark'?'light':'dark')}><i/></button>
         </div>
         <div className="foot-row"><span>Scans</span><span className="mono" style={{color:'var(--muted)'}}>{scanCount} total</span></div>
         <div className="foot-row"><span>Schedule</span><span style={{fontSize:11,color:'var(--teal)',fontWeight:700}}>{settings.schedule}</span></div>

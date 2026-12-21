@@ -8,9 +8,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::State;
 
 // ---------- helpers ----------
@@ -31,6 +32,23 @@ fn powershell_exe() -> PathBuf {
 }
 
 fn run_powershell(script: &str) -> Result<String, String> {
+    let output = powershell_command(script)
+        .output()
+        .map_err(|e| format!("powershell spawn failed: {}", e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "powershell error: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+fn run_powershell_cancellable(script: &str, cancelled: &AtomicBool) -> Result<String, String> {
+    run_command_cancellable(&mut powershell_command(script), cancelled)
+}
+
+fn powershell_command(script: &str) -> Command {
     // Emit UTF-8 bytes straight to stdout so output never depends on the console code page.
     let script = format!(
         "$__out = (& {{ {} }} | Out-String); $__bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($__out); $__stdout = [Console]::OpenStandardOutput(); $__stdout.Write($__bytes, 0, $__bytes.Length); $__stdout.Flush()",
@@ -44,14 +62,63 @@ fn run_powershell(script: &str) -> Result<String, String> {
         // CREATE_NO_WINDOW: no console flash in the GUI app.
         command.creation_flags(0x0800_0000);
     }
-    let output = command
-        .output()
+    command
+}
+
+fn run_command_cancellable(
+    command: &mut Command,
+    cancelled: &AtomicBool,
+) -> Result<String, String> {
+    if cancelled.load(Ordering::SeqCst) {
+        return Err("Cleanup preview stopped.".to_string());
+    }
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("powershell spawn failed: {}", e))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let out_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let status = loop {
+        if cancelled.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            break child.wait();
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(error);
+            }
+        }
+    };
+    let stdout = out_reader
+        .join()
+        .map_err(|_| "powershell stdout reader failed")?
+        .map_err(|e| e.to_string())?;
+    let stderr = err_reader
+        .join()
+        .map_err(|_| "powershell stderr reader failed")?
+        .map_err(|e| e.to_string())?;
+    if cancelled.load(Ordering::SeqCst) {
+        return Err("Cleanup preview stopped.".to_string());
+    }
+    let status = status.map_err(|e| format!("powershell wait failed: {}", e))?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr).to_string();
         return Err(format!("powershell error: {}", stderr));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    Ok(String::from_utf8_lossy(&stdout).to_string())
 }
 
 fn db_path() -> PathBuf {
@@ -205,21 +272,32 @@ $ErrorActionPreference='SilentlyContinue'
 function Get-BackingPhysicalDisk($letter) {
   try {
     $partitions = @(Get-Partition -DriveLetter $letter -ErrorAction Stop)
+    if ($partitions.Count -lt 1) { return }
     if ($partitions.Count -ne 1) { return }
-    $osDisks = @(Get-Disk -Partition $partitions[0] -ErrorAction Stop)
-    if ($osDisks.Count -ne 1) { return }
-    $osDisk = $osDisks[0]
-    $virtualDisks = @(Get-CimAssociatedInstance -Namespace 'root/Microsoft/Windows/Storage' -InputObject $osDisk -ResultClassName MSFT_VirtualDisk -ErrorAction Stop)
+    $osDisk = $null
+    try { $osDisk = Get-Disk -Partition $partitions[0] -ErrorAction Stop } catch {}
+    if (-not $osDisk -and $null -ne $partitions[0].DiskNumber) {
+      try { $osDisk = Get-Disk -Number $partitions[0].DiskNumber -ErrorAction Stop } catch {}
+    }
+    if (-not $osDisk) { return }
+    $virtualDisks = @(Get-CimAssociatedInstance -Namespace 'root/Microsoft/Windows/Storage' -InputObject $osDisk -ResultClassName MSFT_VirtualDisk -ErrorAction SilentlyContinue)
     if ($virtualDisks.Count -gt 1) { return }
     if ($virtualDisks.Count -eq 1) {
-      $physicalDisks = @(Get-PhysicalDisk -VirtualDisk $virtualDisks[0] -ErrorAction Stop)
+      $physicalDisks = @(Get-PhysicalDisk -VirtualDisk $virtualDisks[0] -ErrorAction SilentlyContinue)
     } else {
-      $physicalDisks = @(Get-CimAssociatedInstance -Namespace 'root/Microsoft/Windows/Storage' -InputObject $osDisk -ResultClassName MSFT_PhysicalDisk -ErrorAction Stop)
-      if ($physicalDisks.Count -eq 0) {
-        $counters = @(Get-CimAssociatedInstance -Namespace 'root/Microsoft/Windows/Storage' -InputObject $osDisk -ResultClassName MSFT_StorageReliabilityCounter -ErrorAction Stop)
-        if ($counters.Count -ne 1) { return }
-        $physicalDisks = @(Get-CimAssociatedInstance -Namespace 'root/Microsoft/Windows/Storage' -InputObject $counters[0] -ResultClassName MSFT_PhysicalDisk -ErrorAction Stop)
+      $physicalDisks = @(Get-CimAssociatedInstance -Namespace 'root/Microsoft/Windows/Storage' -InputObject $osDisk -ResultClassName MSFT_PhysicalDisk -ErrorAction SilentlyContinue)
+    }
+    if ($physicalDisks.Count -eq 0) {
+      $counters = @(Get-CimAssociatedInstance -Namespace 'root/Microsoft/Windows/Storage' -InputObject $osDisk -ResultClassName MSFT_StorageReliabilityCounter -ErrorAction SilentlyContinue)
+      if ($counters.Count -eq 1) {
+        $physicalDisks = @(Get-CimAssociatedInstance -Namespace 'root/Microsoft/Windows/Storage' -InputObject $counters[0] -ResultClassName MSFT_PhysicalDisk -ErrorAction SilentlyContinue)
       }
+    }
+    if ($physicalDisks.Count -eq 0 -and $null -ne $osDisk.Number) {
+      $physicalDisks = @(Get-PhysicalDisk -DeviceNumber $osDisk.Number -ErrorAction SilentlyContinue)
+    }
+    if ($physicalDisks.Count -eq 0) {
+      $physicalDisks = @(Get-CimAssociatedInstance -Namespace 'root/Microsoft/Windows/Storage' -InputObject $osDisk -ResultClassName MSFT_PhysicalDisk -ErrorAction SilentlyContinue)
     }
     if ($physicalDisks.Count -eq 1) { return $physicalDisks[0] }
   } catch {}
@@ -232,11 +310,12 @@ foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
   $physical = Get-BackingPhysicalDisk $letter
   if ($physical) {
     $c=$null
-    try { $c = $physical | Get-StorageReliabilityCounter -ErrorAction Stop } catch {}
+    try { $c = Get-StorageReliabilityCounter -PhysicalDisk $physical -ErrorAction Stop } catch {}
     $disk = [pscustomobject]@{
       model=$physical.FriendlyName; serial=$physical.SerialNumber; media=[string]$physical.MediaType;
       bus=[string]$physical.BusType; health=[string]$physical.HealthStatus;
-      temp=$c.Temperature; wear=$c.Wear; hours=$c.PowerOnHours
+    temp=$c.Temperature; wear=$c.Wear; hours=$c.PowerOnHours;
+    reallocated=$c.ReadErrorsTotal; pending=$c.ReadErrorsCorrected; crc=$c.WriteErrorsTotal
     }
   }
   $rows += [pscustomobject]@{ letter=$letter; total=$d.TotalSize; free=$d.AvailableFreeSpace; removable=($d.DriveType -eq 'Removable'); disk=$disk }
@@ -301,9 +380,11 @@ fn parse_drive_rows(json: &str) -> Result<Vec<DriveInfo>, String> {
                 .and_then(|v| v.as_u64())
                 .filter(|w| *w <= 100)
                 .map(|w| w as u8),
-            reallocated: None,
-            pending: None,
-            crc_errors: None,
+            reallocated: field("reallocated")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32),
+            pending: field("pending").and_then(|v| v.as_u64()).map(|v| v as u32),
+            crc_errors: field("crc").and_then(|v| v.as_u64()).map(|v| v as u32),
             power_on_hours: field("hours").and_then(|v| v.as_u64()).map(|h| h as u32),
             drive_type: classify_drive_type(&media, bus.as_deref().unwrap_or("")),
             health_status: non_empty(field("health")),
@@ -328,7 +409,7 @@ fn drives() -> Result<serde_json::Value, String> {
 #[tauri::command]
 fn smart(drive_id: String) -> Result<serde_json::Value, String> {
     let drive = collect_drives()?.into_iter().find(|d| d.id == drive_id);
-    Ok(match drive {
+    let response = match drive {
         Some(d) => serde_json::json!({
             "drive_id": drive_id,
             "available": d.temperature.is_some() || d.wear_percent.is_some() || d.power_on_hours.is_some(),
@@ -341,8 +422,26 @@ fn smart(drive_id: String) -> Result<serde_json::Value, String> {
             "health_status": d.health_status,
             "note": "Read-only via Get-StorageReliabilityCounter; null means the drive does not expose the value to Windows."
         }),
-        None => serde_json::json!({ "drive_id": drive_id, "available": false, "note": "Drive not found." }),
-    })
+        None => {
+            serde_json::json!({ "drive_id": drive_id, "available": false, "note": "Drive not found." })
+        }
+    };
+    if let Ok(conn) = get_db() {
+        let _ = init_db(&conn);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let _ = conn.execute(
+            "INSERT INTO smart_snapshots (drive_id,ts,data) VALUES (?,?,?)",
+            rusqlite::params![
+                response["drive_id"].as_str().unwrap_or(""),
+                ts,
+                response.to_string()
+            ],
+        );
+    }
+    Ok(response)
 }
 
 fn normalize_path(path: &Path) -> String {
@@ -774,7 +873,19 @@ async fn scanner(
             *active = None;
         }
     }
-    worker_result.map_err(|error| format!("scan worker failed: {error}"))?
+    let result = worker_result.map_err(|error| format!("scan worker failed: {error}"))??;
+    if let Ok(conn) = get_db() {
+        let _ = init_db(&conn);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let _ = conn.execute(
+            "INSERT INTO scans (ts,data) VALUES (?,?)",
+            rusqlite::params![ts, result.to_string()],
+        );
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -803,9 +914,96 @@ fn stop_scanner(state: State<'_, ScannerState>) -> Result<bool, String> {
     }
 }
 
-// 5. cleanup — Build preview per category (read-only preview)
+#[derive(Default)]
+struct CleanupState {
+    next_id: AtomicU64,
+    active: Mutex<Option<(u64, Arc<AtomicBool>)>>,
+}
+
 #[tauri::command]
-fn cleanup(categories: Option<Vec<String>>) -> Result<serde_json::Value, String> {
+fn start_cleanup(state: State<'_, CleanupState>) -> Result<u64, String> {
+    let mut active = state
+        .active
+        .lock()
+        .map_err(|_| "cleanup state is unavailable")?;
+    if active.is_some() {
+        return Err("A cleanup preview is already running.".to_string());
+    }
+    let id = state.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+    *active = Some((id, Arc::new(AtomicBool::new(false))));
+    Ok(id)
+}
+
+#[tauri::command]
+fn stop_cleanup(state: State<'_, CleanupState>, id: u64) -> Result<bool, String> {
+    let active = state
+        .active
+        .lock()
+        .map_err(|_| "cleanup state is unavailable")?;
+    if let Some((_, cancelled)) = active.as_ref().filter(|(current, _)| *current == id) {
+        cancelled.store(true, Ordering::SeqCst);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+// 5. cleanup — Build preview per category (read-only preview)
+#[allow(dead_code)]
+const RECYCLE_BIN_SCRIPT: &str = r#"
+try {
+    [uint64]$count = 0; [uint64]$bytes = 0
+    foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
+        if ($d.DriveType -ne 'Fixed' -or -not $d.IsReady) { continue }
+        $bin = $d.Name + '$Recycle.Bin'
+        if (-not (Test-Path -LiteralPath $bin -ErrorAction Stop)) { continue }
+        $measurement = Get-ChildItem -LiteralPath $bin -Recurse -Force -File -ErrorAction Stop |
+            Measure-Object -Property Length -Sum -ErrorAction Stop
+        $count += $measurement.Count; $bytes += $measurement.Sum
+    }
+    @{ Count = $count; Sum = $bytes } | ConvertTo-Json -Compress
+} catch { 'null' }
+"#;
+
+#[tauri::command]
+async fn cleanup(
+    state: State<'_, CleanupState>,
+    id: u64,
+    categories: Option<Vec<String>>,
+) -> Result<serde_json::Value, String> {
+    let cancelled = {
+        let active = state
+            .active
+            .lock()
+            .map_err(|_| "cleanup state is unavailable")?;
+        active
+            .as_ref()
+            .filter(|(current, _)| *current == id)
+            .map(|(_, cancelled)| cancelled.clone())
+            .ok_or("Cleanup preview is not active.")?
+    };
+    let worker_cancelled = cancelled.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        measure_cleanup(categories, &worker_cancelled)
+    })
+    .await;
+    let mut active = state
+        .active
+        .lock()
+        .map_err(|_| "cleanup state is unavailable")?;
+    if active.as_ref().is_some_and(|(current, _)| *current == id) {
+        *active = None;
+    }
+    if cancelled.load(Ordering::SeqCst) {
+        return Err("Cleanup preview stopped.".to_string());
+    }
+    result.map_err(|error| format!("cleanup worker failed: {error}"))?
+}
+
+fn measure_cleanup(
+    categories: Option<Vec<String>>,
+    cancelled: &AtomicBool,
+) -> Result<serde_json::Value, String> {
     let cats = categories
         .unwrap_or_else(|| vec!["winTemp".into(), "userTemp".into(), "recycleBin".into()]);
     // Only allow-listed categories (safety)
@@ -824,29 +1022,195 @@ fn cleanup(categories: Option<Vec<String>>) -> Result<serde_json::Value, String>
     for cat in filtered.iter() {
         let ps = match cat.as_str() {
             "winTemp" => {
-                r#"Get-ChildItem -Path $env:WINDIR\Temp -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum | Select Count,Sum | ConvertTo-Json -Compress"#
+                r#"$p=Join-Path $env:WINDIR 'Temp'; @(Get-ChildItem -LiteralPath $p -Recurse -Force -File -ErrorAction SilentlyContinue | % { [pscustomobject]@{path=$_.FullName;size=[uint64]$_.Length} }) | ConvertTo-Json -Compress"#
             }
             "userTemp" => {
-                r#"Get-ChildItem -Path $env:TEMP -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum | Select Count,Sum | ConvertTo-Json -Compress"#
+                r#"$p=$env:TEMP; @(Get-ChildItem -LiteralPath $p -Recurse -Force -File -ErrorAction SilentlyContinue | % { [pscustomobject]@{path=$_.FullName;size=[uint64]$_.Length} }) | ConvertTo-Json -Compress"#
             }
             "recycleBin" => {
-                r#"$errs=@(); $files=@(); foreach ($d in [System.IO.DriveInfo]::GetDrives()) { if ($d.DriveType -ne 'Fixed' -or -not $d.IsReady) { continue }; $bin = $d.Name + '$Recycle.Bin'; if (-not (Test-Path -LiteralPath $bin)) { continue }; $e=$null; $files += @(Get-ChildItem -LiteralPath $bin -Recurse -Force -File -ErrorAction SilentlyContinue -ErrorVariable e); if ($e) { $errs += $e } }; if ($errs.Count -gt 0) { 'null' } else { $files | Measure-Object -Property Length -Sum | Select Count,Sum | ConvertTo-Json -Compress }"#
+                r#"@(Get-PSDrive -PSProvider FileSystem | % { $p=Join-Path $_.Root '$Recycle.Bin'; if(Test-Path -LiteralPath $p){ Get-ChildItem -LiteralPath $p -Recurse -Force -File -ErrorAction SilentlyContinue | % { [pscustomobject]@{path=$_.FullName;size=[uint64]$_.Length} } } }) | ConvertTo-Json -Compress"#
             }
             "thumbCache" => {
-                r#"Get-ChildItem -Path "$env:LOCALAPPDATA\Microsoft\Windows\Explorer\thumbcache*.db" -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum | Select Count,Sum | ConvertTo-Json -Compress"#
+                r#"@(Get-ChildItem -LiteralPath (Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Explorer') -Filter 'thumbcache*.db' -Force -File -ErrorAction SilentlyContinue | % { [pscustomobject]@{path=$_.FullName;size=[uint64]$_.Length} }) | ConvertTo-Json -Compress"#
             }
             "deliveryOpt" => {
-                r#"Get-ChildItem -Path "$env:WINDIR\ServiceProfiles\NetworkService\AppData\Local\DeliveryOptimization" -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum | Select Count,Sum | ConvertTo-Json -Compress"#
+                r#"$p=Join-Path $env:WINDIR 'ServiceProfiles\NetworkService\AppData\Local\DeliveryOptimization'; @(Get-ChildItem -LiteralPath $p -Recurse -Force -File -ErrorAction SilentlyContinue | % { [pscustomobject]@{path=$_.FullName;size=[uint64]$_.Length} }) | ConvertTo-Json -Compress"#
             }
             _ => "null",
         };
-        let out = run_powershell(ps).unwrap_or_else(|_| "null".to_string());
-        let v: serde_json::Value = serde_json::from_str(&out).unwrap_or(serde_json::Value::Null);
-        preview.insert(cat.clone(), v);
+        let out = match run_powershell_cancellable(ps, cancelled) {
+            Ok(output) => output,
+            Err(_) => {
+                preview.insert(cat.clone(), serde_json::Value::Null);
+                continue;
+            }
+        };
+        if cancelled.load(Ordering::SeqCst) {
+            return Err("Cleanup preview stopped.".to_string());
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(&out).unwrap_or(serde_json::Value::Null);
+        let files = match value {
+            serde_json::Value::Array(items) => items,
+            serde_json::Value::Object(item) if item.is_empty() => Vec::new(),
+            serde_json::Value::Object(item) => vec![serde_json::Value::Object(item)],
+            _ => Vec::new(),
+        };
+        let count = files.len() as u64;
+        let sum = files
+            .iter()
+            .filter_map(|f| f.get("size").and_then(|v| v.as_u64()))
+            .sum::<u64>();
+        preview.insert(
+            cat.clone(),
+            serde_json::json!({"Count": count, "Sum": sum, "Files": files}),
+        );
     }
-    Ok(
+
+    if cancelled.load(Ordering::SeqCst) {
+        return Err("Cleanup preview stopped.".to_string());
+    }
+    return Ok(
         serde_json::json!({ "preview": preview, "allowed": allowed, "mode": "preview-only read-only" }),
+    );
+}
+
+fn cleanup_file_allowed(category: &str, path: &Path) -> bool {
+    let normalized = normalize_path(path);
+    let roots = match category {
+        "winTemp" => vec![std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("Temp")],
+        "userTemp" => vec![std::env::var_os("TEMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Users\Default\AppData\Local\Temp"))],
+        "recycleBin" => vec![],
+        "thumbCache" => vec![std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Users\Default\AppData\Local"))
+            .join(r"Microsoft\Windows\Explorer")],
+        "deliveryOpt" => vec![std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join(r"ServiceProfiles\NetworkService\AppData\Local\DeliveryOptimization")],
+        _ => return false,
+    };
+    if category == "recycleBin" {
+        return normalized.contains(r"\$recycle.bin\");
+    }
+    roots.iter().any(|root| {
+        let root = normalize_path(root);
+        normalized == root || normalized.starts_with(&format!("{root}\\"))
+    })
+}
+
+fn execute_cleanup(
+    files: Vec<serde_json::Value>,
+    mode: &str,
+    confirmed: bool,
+) -> Result<serde_json::Value, String> {
+    if !confirmed {
+        return Err("Cleanup requires explicit confirmation of the preview.".to_string());
+    }
+    if mode != "recycle" && mode != "permanent" {
+        return Err("Deletion mode must be recycle or permanent.".to_string());
+    }
+    let mut deleted = Vec::new();
+    let mut failures = Vec::new();
+    let mut total_bytes = 0u64;
+    for file in files {
+        let category = file.get("category").and_then(|v| v.as_str()).unwrap_or("");
+        let path = PathBuf::from(
+            file.get("path")
+                .and_then(|v| v.as_str())
+                .ok_or("Cleanup file path is missing.")?,
+        );
+        if !cleanup_file_allowed(category, &path) {
+            failures.push(serde_json::json!({"path": path, "error": "path is outside the allow-listed category"}));
+            continue;
+        }
+        let size = file.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        let escaped = path.to_string_lossy().replace('\'', "''");
+        let script = if mode == "recycle" {
+            format!("Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('{escaped}', 'OnlyErrorDialogs', 'SendToRecycleBin')")
+        } else {
+            format!("Remove-Item -LiteralPath '{escaped}' -Force -ErrorAction Stop")
+        };
+        match run_powershell(&script) {
+            Ok(_) => {
+                total_bytes = total_bytes.saturating_add(size);
+                deleted.push(serde_json::json!({"path": path, "size": size, "category": category}));
+            }
+            Err(error) => failures.push(serde_json::json!({"path": path, "error": error})),
+        }
+    }
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let conn = get_db()?;
+    init_db(&conn).map_err(|e| e.to_string())?;
+    let record = serde_json::json!({"ts": timestamp, "mode": mode, "count": deleted.len(), "bytes": total_bytes, "files": deleted, "failures": failures});
+    conn.execute(
+        "INSERT INTO cleanup_actions (ts,data) VALUES (?,?)",
+        rusqlite::params![timestamp, record.to_string()],
     )
+    .map_err(|e| e.to_string())?;
+    Ok(record)
+}
+
+#[tauri::command]
+fn execute_cleanup_command(
+    files: Vec<serde_json::Value>,
+    mode: Option<String>,
+    confirmed: bool,
+) -> Result<serde_json::Value, String> {
+    execute_cleanup(files, mode.as_deref().unwrap_or("recycle"), confirmed)
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_cleanup_never_returns_a_preview() {
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(
+            measure_cleanup(Some(Vec::new()), &cancelled).unwrap_err(),
+            "Cleanup preview stopped."
+        );
+    }
+
+    #[test]
+    fn cleanup_requires_confirmation_and_rejects_unallowlisted_paths() {
+        assert!(execute_cleanup(Vec::new(), "recycle", false).is_err());
+        assert!(!cleanup_file_allowed(
+            "userTemp",
+            Path::new(r"C:\Users\Public\Documents\do-not-delete.txt")
+        ));
+        assert!(cleanup_file_allowed(
+            "winTemp",
+            Path::new(r"C:\Windows\Temp\cache.tmp")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_terminates_running_measurement() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let signal = cancelled.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            signal.store(true, Ordering::SeqCst);
+        });
+        let start = std::time::Instant::now();
+        let result =
+            run_command_cancellable(Command::new("sh").args(["-c", "exec sleep 10"]), &cancelled);
+        stopper.join().unwrap();
+        assert_eq!(result.unwrap_err(), "Cleanup preview stopped.");
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
 }
 
 // 6. forecast — From free-space history, estimate days until full (read-only calc)
@@ -859,7 +1223,7 @@ fn forecast(
     let conn = get_db().unwrap_or_else(|_| Connection::open_in_memory().unwrap());
     let _ = init_db(&conn);
     // Try to read last 30 snapshots for this drive
-    let mut stmt = conn
+    let stmt = conn
         .prepare("SELECT data FROM smart_snapshots WHERE drive_id=? ORDER BY ts DESC LIMIT 30")
         .unwrap_or_else(|_| conn.prepare("SELECT 1").unwrap());
     let _ = stmt;
@@ -1035,7 +1399,12 @@ mod drive_tests {
 
     #[test]
     fn accepts_single_object_empty_and_bom_output() {
-        assert_eq!(parse_drive_rows("\u{feff}{\"letter\":\"C\",\"total\":1,\"free\":1}").unwrap().len(), 1);
+        assert_eq!(
+            parse_drive_rows("\u{feff}{\"letter\":\"C\",\"total\":1,\"free\":1}")
+                .unwrap()
+                .len(),
+            1
+        );
         assert!(parse_drive_rows("[]").unwrap().is_empty());
         assert!(parse_drive_rows("not json").is_err());
     }
@@ -1148,6 +1517,7 @@ mod scanner_tests {
 fn main() {
     tauri::Builder::default()
         .manage(ScannerState::default())
+        .manage(CleanupState::default())
         .plugin(tauri_plugin_shell::init())
         .invoke_handler(tauri::generate_handler![
             drives,
@@ -1155,7 +1525,10 @@ fn main() {
             scanner,
             scanner_progress,
             stop_scanner,
+            start_cleanup,
+            stop_cleanup,
             cleanup,
+            execute_cleanup_command,
             forecast,
             alerts,
             db,

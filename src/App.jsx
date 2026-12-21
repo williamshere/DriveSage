@@ -8,9 +8,9 @@ import Cleanup from './pages/Cleanup.jsx'
 import History from './pages/History.jsx'
 import Settings from './pages/Settings.jsx'
 import { mockDrives, mockHistory, formatBytes } from './lib/drives.js'
-import { CLEANUP_CATEGORIES } from './lib/cleanup.js'
-import { getDB, setDB, addScan } from './lib/db.js'
-import { getRealDrives } from './lib/tauri.js'
+import { CLEANUP_CATEGORIES, sameCleanupCategories } from './lib/cleanup.js'
+import { getDB, setDB, addScan, addSnapshot } from './lib/db.js'
+import { getRealDrives, getSmart, isDesktopApp } from './lib/tauri.js'
 
 const DEFAULT_SETTINGS={
   schedule:'daily', timeOfDay:'02:00',
@@ -62,8 +62,10 @@ export default function App(){
   const [previewError,setPreviewError]=useState('')
   const [previewing,setPreviewing]=useState(false)
   const [enabledIds,setEnabledIds]=useState(()=> settings.enabledCategories || DEFAULT_SETTINGS.enabledCategories)
-  const [deletionMode,setDeletionMode]=useState('recycle')
   const [preview,setPreview]=useState(null)
+  const previewRun=useRef(null)
+  const enabledIdsRef=useRef(enabledIds)
+  enabledIdsRef.current=enabledIds
   const [scanning,setScanning]=useState(false)
   const [progress,setProgress]=useState({pct:0, phase:'idle'})
   const scanInProgress=useRef(false)
@@ -81,19 +83,51 @@ export default function App(){
   // --- REAL DRIVE DATA: replace demo with Tauri / Vite / .NET real drives ---
   useEffect(()=>{
     let cancelled=false
-    getRealDrives().then(real=>{
+    getRealDrives().then(async real=>{
       if(cancelled) return
       if(real && real.length){
-        const norm = real.map(normalizeDrive).filter(d=> d.capacityBytes && d.capacityBytes>0)
+        const detected = real.map(normalizeDrive).filter(d=> d.capacityBytes && d.capacityBytes>0)
+        const smartResults = await Promise.all(detected.map(async drive=>{
+          const smart = await getSmart(drive.id)
+          return smart ? normalizeDrive({ ...drive, ...smart }) : drive
+        }))
+        const norm = smartResults
         if(norm.length){
           setDrives(norm)
-          // No snapshots are stored yet, so charts and forecast stay empty rather than showing invented data.
-          setHistories(norm.map(d=>({driveId:d.id,temps:[],frees:[]})))
+          const db = getDB()
+          const historyByDrive = new Map()
+          for(const snapshot of db.smart_snapshots || []){
+            const current = historyByDrive.get(snapshot.driveId) || {driveId:snapshot.driveId, temps:[], frees:[]}
+            if(snapshot.temperature != null) current.temps.push(snapshot.temperature)
+            if(snapshot.freeBytes != null) current.frees.push({ts:snapshot.ts, freeBytes:snapshot.freeBytes})
+            historyByDrive.set(snapshot.driveId, current)
+          }
+          const histories = norm.map(d=>{
+            const history=historyByDrive.get(d.id) || {driveId:d.id,temps:[],frees:[]}
+            if(d.temperature != null) history.temps=[...history.temps, d.temperature]
+            if(d.freeBytes != null) history.frees=[...history.frees, {ts:Date.now(), freeBytes:d.freeBytes}]
+            return history
+          })
+          setHistories(histories)
           setSelectedId(norm[0].id)
           setDrivesSource('real')
-          // Also store snapshot for health/forecast
           try{
-            const db=getDB()
+            norm.forEach(d=>addSnapshot({
+              driveId:d.id,
+              temperature:d.temperature,
+              wearPercent:d.wearPercent,
+              reallocated:d.reallocated,
+              pending:d.pending,
+              crcErrors:d.crcErrors,
+              freeBytes:d.freeBytes,
+              capacityBytes:d.capacityBytes,
+            }))
+            norm.forEach(d=>{
+              db.drives = db.drives || []
+              const index = db.drives.findIndex(item=>item.id===d.id)
+              if(index >= 0) db.drives[index] = {...db.drives[index], ...d}
+              else db.drives.push(d)
+            })
             db.lastRealDrives = {ts: Date.now(), drives: norm}
             setDB(db)
           }catch{}
@@ -109,6 +143,7 @@ export default function App(){
   useEffect(()=>{
     const db = getDB(); db.settings = {...settings, theme, enabledCategories: enabledIds}; setDB(db)
   }, [settings, theme, enabledIds])
+  useEffect(()=>{ setPreview(null) }, [enabledIds])
 
   const handleSelectDrive = useCallback((id) => {
     setSelectedId(id)
@@ -117,7 +152,7 @@ export default function App(){
 
   const runScan=async()=>{
     if(scanInProgress.current) return
-    if(!window.__TAURI__?.core?.invoke){
+    if(!isDesktopApp()){
       setScanError('File scanning is available in the DriveSage desktop app, not in a browser preview.')
       return
     }
@@ -184,7 +219,7 @@ export default function App(){
   }
   const stopScan=async()=>{
     if(!scanInProgress.current) return
-    if(!window.__TAURI__?.core?.invoke){
+    if(!isDesktopApp()){
       setScanError('Could not stop the scan because the desktop scanner is unavailable.')
       return
     }
@@ -199,25 +234,58 @@ export default function App(){
   }
 
   const handlePreview=async()=>{
+    if(previewRun.current) return
     setPreviewError('')
+    setPreview(null)
     if(!window.__TAURI__?.core?.invoke){
       setPreview(null)
       setPreviewError('Cleanup preview measures real files and is only available in the DriveSage desktop app.')
       return
     }
+    const run={id:null, stopped:false}
+    previewRun.current=run
+    const categories=[...enabledIds]
     setPreviewing(true)
     try{
-      const result=await window.__TAURI__.core.invoke('cleanup',{categories:enabledIds})
-      const items=CLEANUP_CATEGORIES.filter(cat=>enabledIds.includes(cat.id)).map(cat=>{
+      run.id=await window.__TAURI__.core.invoke('start_cleanup')
+      if(run.stopped) await window.__TAURI__.core.invoke('stop_cleanup',{id:run.id})
+      const result=await window.__TAURI__.core.invoke('cleanup',{id:run.id,categories})
+      if(run.stopped) {
+        setPreviewError('Cleanup preview stopped.')
+        return
+      }
+      if(!sameCleanupCategories(categories,enabledIdsRef.current)) {
+        setPreviewError('Categories changed. Build a new preview.')
+        return
+      }
+      const items=CLEANUP_CATEGORIES.filter(cat=>categories.includes(cat.id)).map(cat=>{
         const m=result.preview?.[cat.id]
-        return { category:cat, count:Number(m?.Count)||0, bytes:Number(m?.Sum)||0, measured:!!m }
+        const files=(Array.isArray(m?.Files)?m.Files:[]).map(file=>({...file, category:cat.id}))
+        return { category:cat, files, count:Number(m?.Count)||0, bytes:Number(m?.Sum)||0, measured:!!m }
       })
       setPreview({ items, totalCount:items.reduce((a,i)=>a+i.count,0), totalBytes:items.reduce((a,i)=>a+i.bytes,0), incomplete:items.some(i=>!i.measured) })
     }catch(error){
       setPreview(null)
-      setPreviewError(error instanceof Error ? error.message : String(error))
+      setPreviewError(run.stopped ? 'Cleanup preview stopped.' : (error instanceof Error ? error.message : String(error)))
     }finally{
+      previewRun.current=null
       setPreviewing(false)
+    }
+
+  }
+
+  const stopPreview=async()=>{
+    const run=previewRun.current
+    if(!run || run.stopped) return
+    run.stopped=true
+    setPreview(null)
+    setPreviewError('Stopping cleanup preview…')
+    if(run.id!==null) {
+      try { await window.__TAURI__.core.invoke('stop_cleanup',{id:run.id}) }
+      catch(error) {
+        run.stopped=false
+        setPreviewError(`Could not stop cleanup preview: ${error instanceof Error ? error.message : String(error)}`)
+      }
     }
   }
 
@@ -242,16 +310,19 @@ export default function App(){
           </div>
         )}
         {page==='dashboard' && <Dashboard drives={drives} histories={histories} settings={settings} onSelectDrive={handleSelectDrive} onScan={runScan} scanning={scanning} onStopScan={stopScan} progress={progress} scanError={scanError} />}
-        {page==='drive' && <DriveDetail drive={selectedDrive} history={histories.find(h=>h.driveId===selectedId)} drives={drives} selectedId={selectedId} onSelect={setSelectedId} />}
+        {page==='drive' && <DriveDetail drive={selectedDrive} history={histories.find(h=>h.driveId===selectedId)} drives={drives} selectedId={selectedId} onSelect={setSelectedId} settings={settings} />}
         {page==='map' && <StorageMap tree={tree} scanning={scanning} progress={progress} onScan={runScan} onStopScan={stopScan} hasScanned={hasScanned} scanError={scanError} />}
         {page==='dupes' && <Duplicates fileCount={fileCount} dupes={dupes} largest={largest} scanning={scanning} progress={progress} onScan={runScan} onStopScan={stopScan} hasScanned={hasScanned} scanError={scanError} />}
-        {page==='cleanup' && <Cleanup enabledIds={enabledIds} setEnabledIds={setEnabledIds} deletionMode={deletionMode} setDeletionMode={setDeletionMode} onPreview={handlePreview} preview={preview} previewing={previewing} previewError={previewError} log={cleanupLog} />}
+        {page==='cleanup' && <Cleanup enabledIds={enabledIds} setEnabledIds={setEnabledIds} onPreview={handlePreview} onStopPreview={stopPreview} preview={preview} previewing={previewing} previewError={previewError} log={cleanupLog} />}
         {page==='history' && <History scans={scans} cleanups={cleanupLog} onExport={handleExportJson} />}
         {page==='settings' && <Settings settings={{...settings, theme, enabledCategories: enabledIds}} setSettings={(updater)=>{
           const next = typeof updater==='function' ? updater({...settings, theme, enabledCategories: enabledIds}) : updater
-          if(next.theme) setTheme(next.theme)
-          if(next.enabledCategories) setEnabledIds(next.enabledCategories)
-          setSettings({...settings, ...next})
+          setSettings(previous=>{
+            const merged={...previous, ...next}
+            if(merged.theme) setTheme(merged.theme)
+            if(merged.enabledCategories) setEnabledIds(merged.enabledCategories)
+            return merged
+          })
         }} />}
       </main>
     </div>
