@@ -78,8 +78,10 @@ What the code does today (verified against `src-tauri/src/main.rs`,
   `executeCleanup()` hardcodes `confirmed: true`, so that flag is a
   caller-side gate, not a user confirmation prompt by itself.)
 - **Allow-list.** Each file must be tagged with one of five categories,
-  and its path must fall under that category's root (checked as a
-  case-insensitive path-prefix match; unknown categories are rejected):
+  and its path must pass a case-insensitive textual prefix check against that
+  category's root; paths are not canonicalized before deletion, so `..` and
+  reparse points are not safely contained by this check (unknown categories
+  are rejected):
   - `winTemp` — under `%WINDIR%\Temp`
   - `userTemp` — under `%TEMP%`
   - `recycleBin` — any path containing a `\$Recycle.Bin\` component
