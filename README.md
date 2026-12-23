@@ -108,3 +108,16 @@ What the code does today (verified against `src-tauri/src/main.rs`,
 Until deletion is wired into the UI with an explicit confirmation step,
 treat the preview as the supported way to see what could be reclaimed,
 and use Windows Disk Cleanup / Storage Sense to actually reclaim space.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- Committers and reviewers: [@williamshere](https://github.com/williamshere)
+- Approvers: [@williamshere](https://github.com/williamshere)
+
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
