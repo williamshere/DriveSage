@@ -1,8 +1,7 @@
 ﻿# DriveSage — Build Complete (Updated)
 
 ## What was built
-Premium local-first Windows desktop app (Vite + React 18, Recharts) + Tauri v2 Rust backend (drive/SMART/scanner reads are read-only; the
-cleanup backend can delete allow-listed files — see README "Cleanup deletion"). All 5 milestones complete plus Tauri wiring for real drive data.
+Premium local-first Windows desktop app (Vite + React 18, Recharts) + Tauri v2 Rust backend (drive/SMART/scanner reads are read-only; the cleanup backend can delete allow-listed files — see README "Cleanup deletion"). Detection, SMART, scanning, and cleanup preview are built; the UI confirmation flow for cleanup deletion remains unfinished.
 
 ### Tauri v2 Backend (NEW — per prompt)
 - `src-tauri/tauri.conf.json` — productName DriveSage, identifier com.drivesage.app, devUrl http://localhost:1420, frontendDist ../dist, bundle icon
