@@ -100,9 +100,10 @@ What the code does today (verified against `src-tauri/src/main.rs`,
   - `permanent` deletes immediately and irreversibly
     (`Remove-Item -Force`); those files do not go to the Recycle Bin.
   Any other mode value is rejected.
-- **Record keeping.** Each execution writes a row to the local
-  `cleanup_actions` table with the timestamp, mode, deleted count,
-  total bytes, the deleted files, and any failures.
+- **Record keeping.** Executions that reach the persistence step write a row to the local
+  `cleanup_actions` table with the timestamp, mode, deleted count, total bytes,
+  the deleted files, and any failures. A missing or non-string `path` aborts
+  processing before that row is written.
 
 Until deletion is wired into the UI with an explicit confirmation step,
 treat the preview as the supported way to see what could be reclaimed,
