@@ -1075,8 +1075,23 @@ fn measure_cleanup(
     );
 }
 
+fn is_drive_root_recycle_bin_path(normalized: &str) -> bool {
+    let bytes = normalized.as_bytes();
+    bytes.len() > 16
+        && bytes[0].is_ascii_alphabetic()
+        && normalized[1..].starts_with(r":\$recycle.bin\")
+}
+
+fn canonical_path_is_within_root(normalized_path: &str, normalized_root: &str) -> bool {
+    normalized_path != normalized_root
+        && normalized_path.starts_with(&format!("{normalized_root}\\"))
+}
+
 fn cleanup_file_allowed(category: &str, path: &Path) -> bool {
-    let normalized = normalize_path(path);
+    let Ok(canonical_path) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let normalized = normalize_path(&canonical_path);
     let roots = match category {
         "winTemp" => vec![std::env::var_os("WINDIR")
             .map(PathBuf::from)
@@ -1097,11 +1112,14 @@ fn cleanup_file_allowed(category: &str, path: &Path) -> bool {
         _ => return false,
     };
     if category == "recycleBin" {
-        return normalized.contains(r"\$recycle.bin\");
+        return is_drive_root_recycle_bin_path(&normalized);
     }
     roots.iter().any(|root| {
-        let root = normalize_path(root);
-        normalized == root || normalized.starts_with(&format!("{root}\\"))
+        let Ok(canonical_root) = std::fs::canonicalize(root) else {
+            return false;
+        };
+        let root = normalize_path(&canonical_root);
+        canonical_path_is_within_root(&normalized, &root)
     })
 }
 
@@ -1126,6 +1144,10 @@ fn execute_cleanup(
                 .and_then(|v| v.as_str())
                 .ok_or("Cleanup file path is missing.")?,
         );
+        let Ok(path) = std::fs::canonicalize(&path) else {
+            failures.push(serde_json::json!({"path": path, "error": "path is outside the allow-listed category"}));
+            continue;
+        };
         if !cleanup_file_allowed(category, &path) {
             failures.push(serde_json::json!({"path": path, "error": "path is outside the allow-listed category"}));
             continue;
@@ -1189,7 +1211,26 @@ mod cleanup_tests {
             "userTemp",
             Path::new(r"C:\Users\Public\Documents\do-not-delete.txt")
         ));
-        assert!(cleanup_file_allowed(
+        assert!(canonical_path_is_within_root(
+            r"c:\windows\temp\cache.tmp",
+            r"c:\windows\temp"
+        ));
+        assert!(!canonical_path_is_within_root(
+            r"c:\windows\temp",
+            r"c:\windows\temp"
+        ));
+        assert!(!canonical_path_is_within_root(
+            r"c:\windows\tempevil\cache.tmp",
+            r"c:\windows\temp"
+        ));
+        assert!(is_drive_root_recycle_bin_path(
+            r"c:\$recycle.bin\s-1-5-21\file.tmp"
+        ));
+        assert!(!is_drive_root_recycle_bin_path(r"c:\$recycle.bin"));
+        assert!(!is_drive_root_recycle_bin_path(
+            r"c:\users\alice\$recycle.bin\file.tmp"
+        ));
+        assert!(!cleanup_file_allowed(
             "winTemp",
             Path::new(r"C:\Windows\Temp\cache.tmp")
         ));
