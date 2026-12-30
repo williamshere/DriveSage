@@ -548,9 +548,7 @@ fn scan_directory(path: PathBuf, depth: u8, root_name: &str, context: &ScanConte
     if context.should_stop() {
         return node;
     }
-    if depth == 0 {
-        context.update_progress(root_name, "Scanning local files");
-    }
+    context.update_progress(&path.to_string_lossy(), "Scanning local files");
     let entries = match fs::read_dir(&path) {
         Ok(entries) => entries,
         Err(_) => {
@@ -680,7 +678,7 @@ fn hash_file(
 
 fn find_duplicate_groups(
     files: &[ScannedFile],
-    cancelled: &AtomicBool,
+    context: &ScanContext,
 ) -> Result<(Vec<Vec<ScannedFile>>, u64), String> {
     let mut by_size: HashMap<u64, Vec<&ScannedFile>> = HashMap::new();
     for file in files {
@@ -688,25 +686,43 @@ fn find_duplicate_groups(
             by_size.entry(file.size).or_default().push(file);
         }
     }
+    let candidate_count: usize = by_size
+        .values()
+        .filter(|group| group.len() > 1)
+        .map(|group| group.len())
+        .sum();
+    let mut checked = 0usize;
     let mut duplicate_groups = Vec::new();
     let mut reclaimable = 0u64;
     for same_size in by_size.into_values().filter(|group| group.len() > 1) {
-        if cancelled.load(Ordering::Relaxed) {
+        if context.cancelled.load(Ordering::Relaxed) {
             return Err("Scan stopped.".to_string());
         }
         let mut by_first_block: HashMap<Vec<u8>, Vec<&ScannedFile>> = HashMap::new();
         for file in same_size {
-            if let Some(hash) = hash_file(file, true, cancelled) {
+            checked += 1;
+            if checked == 1 || checked % 32 == 0 || checked == candidate_count {
+                context.state.update_progress(
+                    "",
+                    &format!("Checking duplicate candidates ({checked}/{candidate_count})"),
+                    context.file_count.load(Ordering::Relaxed),
+                    context.bytes_scanned.load(Ordering::Relaxed),
+                );
+            }
+            if let Some(hash) = hash_file(file, true, &context.cancelled) {
                 by_first_block.entry(hash).or_default().push(file);
             }
         }
         for first_block_matches in by_first_block.into_values().filter(|group| group.len() > 1) {
-            if cancelled.load(Ordering::Relaxed) {
+            if context.cancelled.load(Ordering::Relaxed) {
                 return Err("Scan stopped.".to_string());
             }
             let mut by_full_hash: HashMap<Vec<u8>, Vec<&ScannedFile>> = HashMap::new();
             for file in first_block_matches {
-                if let Some(hash) = hash_file(file, false, cancelled) {
+                if context.cancelled.load(Ordering::Relaxed) {
+                    return Err("Scan stopped.".to_string());
+                }
+                if let Some(hash) = hash_file(file, false, &context.cancelled) {
                     by_full_hash.entry(hash).or_default().push(file);
                 }
             }
@@ -789,7 +805,7 @@ fn scan_paths(
             .map_err(|_| "scan file list is unavailable")?;
         std::mem::take(&mut *scanned_files)
     };
-    let (duplicate_groups, reclaimable_bytes) = find_duplicate_groups(&files, &cancelled)?;
+    let (duplicate_groups, reclaimable_bytes) = find_duplicate_groups(&files, &context)?;
     files.sort_by(|left, right| right.size.cmp(&left.size));
     files.truncate(20);
     let total_bytes = context.bytes_scanned.load(Ordering::Relaxed);

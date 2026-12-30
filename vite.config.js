@@ -7,14 +7,6 @@ export default defineConfig({
   preview: { port: 1420, host: '0.0.0.0' },
   build: {
     outDir: 'dist',
-    chunkSizeWarningLimit: 600,
-    rollupOptions: {
-      output: {
-        manualChunks: {
-          vendor: ['react', 'react-dom'],
-          recharts: ['recharts']
-        }
-      }
-    }
+    chunkSizeWarningLimit: 600
   }
 })
