@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "DriveSage — Storage Health & Cleanup Studio"
 authors = ["DriveSage Team"]
 edition = "2021"
-license = "MIT"
+license-file = "../LICENSE"
 rust-version = "1.77"
 
 [build-dependencies]
