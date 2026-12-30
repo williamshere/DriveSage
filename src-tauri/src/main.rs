@@ -633,7 +633,7 @@ fn scan_directory(path: PathBuf, depth: u8, root_name: &str, context: &ScanConte
         node.file_count = node.file_count.saturating_add(child.file_count);
     }
     node.children
-        .sort_by(|left, right| right.size.cmp(&left.size));
+        .sort_by_key(|left| std::cmp::Reverse(left.size));
     node
 }
 
@@ -806,7 +806,7 @@ fn scan_paths(
         std::mem::take(&mut *scanned_files)
     };
     let (duplicate_groups, reclaimable_bytes) = find_duplicate_groups(&files, &context)?;
-    files.sort_by(|left, right| right.size.cmp(&left.size));
+    files.sort_by_key(|left| std::cmp::Reverse(left.size));
     files.truncate(20);
     let total_bytes = context.bytes_scanned.load(Ordering::Relaxed);
     let file_count = context.file_count.load(Ordering::Relaxed);
@@ -1086,9 +1086,9 @@ fn measure_cleanup(
     if cancelled.load(Ordering::SeqCst) {
         return Err("Cleanup preview stopped.".to_string());
     }
-    return Ok(
+    Ok(
         serde_json::json!({ "preview": preview, "allowed": allowed, "mode": "preview-only read-only" }),
-    );
+    )
 }
 
 fn is_drive_root_recycle_bin_path(normalized: &str) -> bool {
@@ -1361,11 +1361,9 @@ fn db(action: String, payload: Option<serde_json::Value>) -> Result<serde_json::
                 })
                 .map_err(|e| e.to_string())?;
             let mut out = Vec::new();
-            for r in rows {
-                if let Ok(s) = r {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
-                        out.push(v);
-                    }
+            for s in rows.flatten() {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
+                    out.push(v);
                 }
             }
             Ok(serde_json::json!({ "scans": out }))
