@@ -111,7 +111,7 @@ and use Windows Disk Cleanup / Storage Sense to actually reclaim space.
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE).
+Copyright (c) 2026 Erik Williams. All rights reserved. Proprietary — see [LICENSE](LICENSE) for details.
 
 ## Code signing policy
 
